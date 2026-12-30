@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -14,6 +14,7 @@ from config import (
     HTTP_TIMEOUT,
     MAX_RETRIES,
     RAW_POSTS_PATH,
+    RAW_POSTS_RETENTION_HOURS,
     RESULTS_DIR,
     RETRY_BASE_DELAY,
     RSS_URL,
@@ -26,6 +27,19 @@ DC_NS = {"dc": "http://purl.org/dc/elements/1.1/"}
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_iso(value: str) -> datetime | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def parse_pub_date(value: str) -> str:
@@ -140,6 +154,37 @@ def append_raw_posts(posts: list[dict[str, Any]]) -> None:
             handle.write(json.dumps(post, ensure_ascii=False) + "\n")
 
 
+def _raw_post_stamp(post: dict[str, Any]) -> datetime | None:
+    return parse_iso(str(post.get("published_at") or "")) or parse_iso(
+        str(post.get("fetched_at") or "")
+    )
+
+
+def prune_raw_posts(posts: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    current = load_raw_posts() if posts is None else posts
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=RAW_POSTS_RETENTION_HOURS)
+    kept: list[dict[str, Any]] = []
+    for post in current:
+        stamp = _raw_post_stamp(post)
+        if stamp is None or stamp >= cutoff:
+            kept.append(post)
+    if len(kept) == len(current):
+        return kept
+    ensure_results_dir()
+    tmp_path = RAW_POSTS_PATH.with_suffix(RAW_POSTS_PATH.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        for post in kept:
+            handle.write(json.dumps(post, ensure_ascii=False) + "\n")
+    tmp_path.replace(RAW_POSTS_PATH)
+    removed = len(current) - len(kept)
+    if removed:
+        console.print(
+            f"[cyan]Архив[/cyan]: удалено {removed} записей старше "
+            f"{RAW_POSTS_RETENTION_HOURS:g} ч, осталось {len(kept)}"
+        )
+    return kept
+
+
 def fetch_new_posts() -> list[dict[str, Any]]:
     ensure_results_dir()
     if not RAW_POSTS_PATH.exists():
@@ -158,8 +203,9 @@ def fetch_new_posts() -> list[dict[str, Any]]:
         known_guids.add(guid)
         known_links.add(link)
     append_raw_posts(fresh)
+    kept = prune_raw_posts(existing + fresh)
     console.print(
         f"[cyan]RSS[/cyan]: получено {len(parsed)}, новых {len(fresh)}, "
-        f"в архиве {len(existing) + len(fresh)}"
+        f"в архиве {len(kept)}"
     )
     return fresh

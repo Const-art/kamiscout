@@ -54,6 +54,8 @@ jobs:
           RSS_URL: https://rss.nodeseek.com/
           FRESHNESS_HOURS: "24"
           STATE_RETENTION_HOURS: "48"
+          RAW_POSTS_RETENTION_HOURS: "48"
+          REPORT_RETENTION_HOURS: "120"
           POLL_INTERVAL_SEC: "60"
           RUN_WINDOW_SEC: "540"
         run: python main.py run

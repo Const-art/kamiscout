@@ -24,6 +24,7 @@ from config import (
     OPENROUTER_HEADERS,
     OPENROUTER_MODEL,
     REPORT_PATH,
+    REPORT_RETENTION_HOURS,
     RESULTS_DIR,
     RETRY_BASE_DELAY,
     STATE_MAX_ENTRIES,
@@ -423,6 +424,35 @@ def append_report(records: list[dict[str, Any]]) -> None:
             writer.writerow(_csv_row(record))
 
 
+def prune_report() -> None:
+    if not REPORT_PATH.exists() or REPORT_PATH.stat().st_size == 0:
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=REPORT_RETENTION_HOURS)
+    with REPORT_PATH.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or EXPORT_FIELDS)
+        rows = list(reader)
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        stamp = parse_iso(str(row.get("published_at") or ""))
+        if stamp is None or stamp >= cutoff:
+            kept.append(row)
+    removed = len(rows) - len(kept)
+    if not removed:
+        return
+    tmp_path = REPORT_PATH.with_suffix(REPORT_PATH.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in kept:
+            writer.writerow({field: row.get(field, "") for field in fieldnames})
+    tmp_path.replace(REPORT_PATH)
+    console.print(
+        f"[cyan]CSV[/cyan]: удалено {removed} записей старше "
+        f"{REPORT_RETENTION_HOURS:g} ч, осталось {len(kept)}"
+    )
+
+
 def make_client() -> OpenAI:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY не задан")
@@ -436,6 +466,7 @@ def make_client() -> OpenAI:
 def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
     ensure_results_dir()
     ensure_report_file()
+    prune_report()
     keywords = load_keywords()
     seen = load_state()
     if SEED_ON_EMPTY_STATE and not seen:
@@ -510,6 +541,7 @@ def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
     if write_latest:
         export_latest(records)
     append_report(records)
+    prune_report()
     notify_items = [
         record
         for record in records
