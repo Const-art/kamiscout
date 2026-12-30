@@ -63,6 +63,7 @@ EXPORT_FIELDS = [
     "delivery_ru",
     "contact_info",
     "matched_keywords",
+    "fallback",
     "link",
 ]
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -334,6 +335,36 @@ def build_record(post: dict[str, Any], matched: list[str], analysis: dict[str, A
         "delivery_ru": analysis.get("delivery_ru") or "",
         "contact_info": analysis.get("contact_info") or DEFAULT_CONTACT,
         "matched_keywords": matched,
+        "fallback": False,
+        "link": post.get("link") or "",
+        "guid": post.get("guid") or "",
+    }
+
+
+def build_fallback_record(
+    post: dict[str, Any],
+    matched: list[str],
+    error: Exception,
+) -> dict[str, Any]:
+    title = str(post.get("title") or "").strip() or "Без заголовка"
+    description = str(post.get("description") or "").strip() or "В ленте нет описания"
+    return {
+        "published_at": post.get("published_at") or "",
+        "category": post.get("category") or "",
+        "author": post.get("author") or "",
+        "title_orig": title,
+        "title_ru": title,
+        "summary_ru": description,
+        "deal_type": "Без перевода",
+        "is_offer": True,
+        "price_ru": "Не указана",
+        "price_note_ru": "",
+        "warranty_ru": "",
+        "delivery_ru": "",
+        "contact_info": DEFAULT_CONTACT,
+        "matched_keywords": matched,
+        "fallback": True,
+        "fallback_error": str(error),
         "link": post.get("link") or "",
         "guid": post.get("guid") or "",
     }
@@ -351,6 +382,8 @@ def _csv_row(record: dict[str, Any]) -> dict[str, Any]:
         row["matched_keywords"] = ", ".join(str(item) for item in keywords)
     if isinstance(row.get("is_offer"), bool):
         row["is_offer"] = "true" if row["is_offer"] else "false"
+    if isinstance(row.get("fallback"), bool):
+        row["fallback"] = "true" if row["fallback"] else "false"
     return row
 
 
@@ -457,10 +490,21 @@ def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
             try:
                 analysis = analyze_post(client, post, rates)
             except Exception as exc:  # noqa: BLE001
-                console.print(f"[red]Пост {guid} оставлен на повтор: {exc}[/red]")
+                fallback = build_fallback_record(post, matched, exc)
+                records.append(fallback)
+                seen[guid] = utc_now_iso()
+                console.print(
+                    f"[yellow]fallback без перевода[/yellow]: пост {guid} "
+                    f"после всех повторов ({exc})"
+                )
                 continue
-            records.append(build_record(post, matched, analysis))
+            record = build_record(post, matched, analysis)
+            records.append(record)
             seen[guid] = utc_now_iso()
+            console.print(
+                f"[cyan]Разбор[/cyan]: {guid} → {record.get('deal_type')}, "
+                f"is_offer={str(bool(record.get('is_offer'))).lower()}"
+            )
 
     save_state(seen)
     if write_latest:
@@ -469,13 +513,21 @@ def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
     notify_items = [
         record
         for record in records
-        if (record.get("is_offer") or not NOTIFY_OFFERS_ONLY)
+        if (
+            record.get("fallback")
+            or record.get("is_offer")
+            or not NOTIFY_OFFERS_ONLY
+        )
     ]
-    skipped = len(records) - len(notify_items)
-    if skipped:
+    skipped_records = [record for record in records if record not in notify_items]
+    if skipped_records:
+        skipped_types = ", ".join(
+            f"{record.get('guid')}={record.get('deal_type')}"
+            for record in skipped_records
+        )
         console.print(
-            f"[dim]Telegram[/dim]: пропущено непредложений {skipped} "
-            f"(NOTIFY_OFFERS_ONLY={str(NOTIFY_OFFERS_ONLY).lower()})"
+            f"[dim]Telegram[/dim]: пропущено непредложений {len(skipped_records)} "
+            f"(NOTIFY_OFFERS_ONLY={str(NOTIFY_OFFERS_ONLY).lower()}): {skipped_types}"
         )
     notify_matches(notify_items)
     console.print(

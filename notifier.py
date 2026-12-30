@@ -28,14 +28,6 @@ def _clip(text: str, limit: int = TELEGRAM_LIMIT) -> str:
 
 
 def format_telegram_message(item: dict[str, Any]) -> str:
-    deal_type = html.escape(str(item.get("deal_type") or "Обсуждение"))
-    title = html.escape(str(item.get("title_ru") or item.get("title_orig") or "Без заголовка"))
-    summary = html.escape(str(item.get("summary_ru") or "Краткое содержание недоступно."))
-    price = html.escape(str(item.get("price_ru") or "Не указана"))
-    price_note = str(item.get("price_note_ru") or "").strip()
-    warranty = str(item.get("warranty_ru") or "").strip()
-    delivery = str(item.get("delivery_ru") or "").strip()
-    contact = html.escape(str(item.get("contact_info") or "Только через ЛС на форуме"))
     keywords = item.get("matched_keywords") or []
     if isinstance(keywords, str):
         tags = keywords
@@ -44,6 +36,24 @@ def format_telegram_message(item: dict[str, Any]) -> str:
     tags = html.escape(tags or "—")
     link = html.escape(str(item.get("link") or ""))
     category = html.escape(str(item.get("category") or "—"))
+    if item.get("fallback"):
+        title = html.escape(str(item.get("title_orig") or item.get("title_ru") or "Без заголовка"))
+        summary = html.escape(str(item.get("summary_ru") or "В ленте нет описания"))
+        body = (
+            f"<b>[Без перевода] {title}</b>\n"
+            f"<b>Оригинал:</b> {summary}\n"
+            f"<b>Теги / Раздел:</b> {tags} / {category}\n"
+            f"{link}"
+        )
+        return _clip(body)
+    deal_type = html.escape(str(item.get("deal_type") or "Обсуждение"))
+    title = html.escape(str(item.get("title_ru") or item.get("title_orig") or "Без заголовка"))
+    summary = html.escape(str(item.get("summary_ru") or "Краткое содержание недоступно."))
+    price = html.escape(str(item.get("price_ru") or "Не указана"))
+    price_note = str(item.get("price_note_ru") or "").strip()
+    warranty = str(item.get("warranty_ru") or "").strip()
+    delivery = str(item.get("delivery_ru") or "").strip()
+    contact = html.escape(str(item.get("contact_info") or "Только через ЛС на форуме"))
     lines = [
         f"<b>[{deal_type}] {title}</b>",
         f"<b>Суть:</b> {summary}",
