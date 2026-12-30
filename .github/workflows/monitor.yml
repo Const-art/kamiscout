@@ -49,7 +49,8 @@ jobs:
           OPENROUTER_MODEL: deepseek/deepseek-chat
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          NOTIFY_OFFERS_ONLY: "true"
+          ALLOWED_DEAL_TYPES: "Продажа"
+          BLOCKED_CATEGORIES: "carpool,daily,review,tech,expose,photo-share"
           SEED_ON_EMPTY_STATE: "true"
           RSS_URL: https://rss.nodeseek.com/
           FRESHNESS_HOURS: "24"

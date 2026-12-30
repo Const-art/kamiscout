@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 from rich.console import Console
 
-from config import HTTP_TIMEOUT, USER_AGENT
+from config import BLOCKED_CATEGORIES, HTTP_TIMEOUT, USER_AGENT
 
 console = Console()
 
@@ -49,17 +49,98 @@ def apply_slang(text: str) -> str:
     return result
 
 
+BUY_RE = re.compile(r"求购|收购|【\s*\d*\s*收|\[\s*\d*\s*收|^收")
+CARPOOL_MARKERS = ("拼车", "上车", "合租", "车找人", "人找车", "找车", "额度车")
+INFRA_MARKERS = (
+    "vps",
+    "vpn",
+    "vds",
+    "cdn",
+    "socks5",
+    "clash",
+    "独服",
+    "独立服务器",
+    "云主机",
+    "主机",
+    "服务器",
+    "机场",
+    "代理",
+    "家宽",
+    "住宅ip",
+    "住宅代理",
+    "流量",
+    "节点",
+    "小鸡",
+    "NAT鸡",
+)
+TOPUP_MARKERS = ("代充",)
+
+
+def _post_fields(post: dict[str, Any] | None = None, title: str = "", description: str = "", category: str = "") -> tuple[str, str, str]:
+    if post is not None:
+        title = str(post.get("title") or title)
+        description = str(post.get("description") or description)
+        category = str(post.get("category") or category)
+    return title.strip(), description.strip(), category.strip()
+
+
 def local_deal_hint(title: str, description: str) -> str | None:
     text = f"{title}\n{description}"
-    buy_markers = ("求购", "【收】", "[收]", "收购")
-    if any(marker in text for marker in buy_markers):
+    if BUY_RE.search(title.strip()) or any(marker in text for marker in ("求购", "【收】", "[收]", "收购")):
         return "Куплю/Ищу"
     if title.strip().startswith("收") or title.strip().startswith("【收"):
         return "Куплю/Ищу"
-    if any(marker in text for marker in ("拼车", "上车", "合租")):
+    if "收" in title and not any(marker in title for marker in ("出", "出售", "转让")):
+        return "Куплю/Ищу"
+    if any(marker in text for marker in CARPOOL_MARKERS) or ("车" in title and "找" in title):
         return "Складчина"
     if any(marker in text for marker in ("出", "出售", "转让", "需要的来")):
         return "Продажа"
+    return None
+
+
+def is_buy_request(title: str, description: str) -> bool:
+    return local_deal_hint(title, description) == "Куплю/Ищу"
+
+
+def is_carpool_post(title: str, description: str, category: str = "") -> bool:
+    if category.casefold() == "carpool":
+        return True
+    text = f"{title}\n{description}"
+    if any(marker in text for marker in CARPOOL_MARKERS):
+        return True
+    if "车" in title and category.casefold() in {"trade", "carpool", ""}:
+        return True
+    return False
+
+
+def is_infra_post(title: str, description: str) -> bool:
+    haystack = f"{title}\n{description}".casefold()
+    return any(marker.casefold() in haystack for marker in INFRA_MARKERS)
+
+
+def is_topup_post(title: str, description: str) -> bool:
+    text = f"{title}\n{description}"
+    if any(marker in text for marker in ("成品号", "成品", "激活码", "兑换码")):
+        return False
+    return any(marker in text for marker in TOPUP_MARKERS)
+
+
+def local_reject_reason(post: dict[str, Any]) -> str | None:
+    title, description, category = _post_fields(post)
+    category_key = category.casefold()
+    if category_key in BLOCKED_CATEGORIES:
+        if category_key == "carpool":
+            return "складчина"
+        return "информационный раздел"
+    if is_buy_request(title, description):
+        return "куплю/ищу"
+    if is_carpool_post(title, description, category):
+        return "складчина"
+    if is_infra_post(title, description):
+        return "инфраструктура"
+    if is_topup_post(title, description):
+        return "пополнение"
     return None
 
 
@@ -214,6 +295,8 @@ def normalize_deal_type(raw: str, hint: str | None = None) -> str:
 
 
 def infer_is_offer(deal_type: str, raw_flag: Any) -> bool:
+    if deal_type != "Продажа":
+        return False
     if isinstance(raw_flag, bool):
         return raw_flag
     if isinstance(raw_flag, str) and raw_flag.strip():
@@ -222,4 +305,4 @@ def infer_is_offer(deal_type: str, raw_flag: Any) -> bool:
             return True
         if lowered in {"false", "0", "no", "нет"}:
             return False
-    return deal_type in {"Продажа", "Складчина"}
+    return True

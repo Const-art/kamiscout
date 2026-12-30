@@ -17,7 +17,7 @@ from config import (
     KEYWORDS_PATH,
     LATEST_PATH,
     MAX_RETRIES,
-    NOTIFY_OFFERS_ONLY,
+    ALLOWED_DEAL_TYPES,
     SEED_ON_EMPTY_STATE,
     OPENROUTER_API_KEY,
     OPENROUTER_BASE_URL,
@@ -43,6 +43,7 @@ from offers import (
     format_price_ru,
     infer_is_offer,
     local_deal_hint,
+    local_reject_reason,
     normalize_currency,
     normalize_deal_type,
     parse_amount,
@@ -219,7 +220,13 @@ def analyze_post(client: OpenAI, post: dict[str, Any], rates: dict[str, float]) 
         "- warranty_ru: гарантия, возврат, условия при слете. Иначе пустая строка.\n"
         "- delivery_ru: что передают, например логин, пароль, 2FA, refresh token. Иначе пустая строка.\n"
         "- deal_type только из списка выше.\n"
-        "- is_offer=false для Куплю/Ищу (求购/收) и пустого обсуждения без товара или услуги.\n"
+        "- is_offer=true только для прямой продажи готового аккаунта, подписки, "
+        "ключа активации или API-кредитов.\n"
+        "- is_offer=false для Куплю/Ищу (求购/收), складчины, обсуждения, "
+        "пополнения/代充, а также рекламы и продажи VPS, VPN, прокси, хостинга, "
+        "трафика, серверов и узлов.\n"
+        "- Раздел info сам по себе не запрещает продажу: кредиты API и аккаунты "
+        "в info могут быть is_offer=true.\n"
         "- price_amount — число или null. price_currency: CNY, USD, EUR, RUB или пустая строка.\n"
         "- Не пересчитывай валюту в доллары и рубли.\n"
         "- contact_info: Telegram, WeChat, QQ или ссылка на магазин, если они есть в тексте. "
@@ -276,8 +283,18 @@ def normalize_analysis(
     )
     deal_type = normalize_deal_type(str(data.get("deal_type") or ""), hint)
     is_offer = infer_is_offer(deal_type, data.get("is_offer"))
-    if hint == "Куплю/Ищу":
+    reject_reason = local_reject_reason(post)
+    if hint == "Куплю/Ищу" or reject_reason == "куплю/ищу":
         deal_type = "Куплю/Ищу"
+        is_offer = False
+    elif reject_reason == "складчина" or hint == "Складчина":
+        deal_type = "Складчина"
+        is_offer = False
+    elif reject_reason:
+        if deal_type == "Продажа":
+            deal_type = "Обсуждение"
+        is_offer = False
+    elif deal_type not in ALLOWED_DEAL_TYPES:
         is_offer = False
     amount = parse_amount(data.get("price_amount"))
     currency = normalize_currency(str(data.get("price_currency") or ""))
@@ -349,6 +366,7 @@ def build_fallback_record(
 ) -> dict[str, Any]:
     title = str(post.get("title") or "").strip() or "Без заголовка"
     description = str(post.get("description") or "").strip() or "В ленте нет описания"
+    reject_reason = local_reject_reason(post)
     return {
         "published_at": post.get("published_at") or "",
         "category": post.get("category") or "",
@@ -357,7 +375,7 @@ def build_fallback_record(
         "title_ru": title,
         "summary_ru": description,
         "deal_type": "Без перевода",
-        "is_offer": True,
+        "is_offer": reject_reason is None,
         "price_ru": "Не указана",
         "price_note_ru": "",
         "warranty_ru": "",
@@ -366,9 +384,50 @@ def build_fallback_record(
         "matched_keywords": matched,
         "fallback": True,
         "fallback_error": str(error),
+        "reject_reason": reject_reason or "",
         "link": post.get("link") or "",
         "guid": post.get("guid") or "",
     }
+
+
+def build_skip_record(
+    post: dict[str, Any],
+    matched: list[str],
+    reason: str,
+) -> dict[str, Any]:
+    title = str(post.get("title") or "").strip() or "Без заголовка"
+    hint = local_deal_hint(title, str(post.get("description") or ""))
+    deal_type = hint or ("Складчина" if reason == "складчина" else "Обсуждение")
+    if reason == "куплю/ищу":
+        deal_type = "Куплю/Ищу"
+    return {
+        "published_at": post.get("published_at") or "",
+        "category": post.get("category") or "",
+        "author": post.get("author") or "",
+        "title_orig": title,
+        "title_ru": title,
+        "summary_ru": f"Локальный отсев: {reason}",
+        "deal_type": deal_type,
+        "is_offer": False,
+        "price_ru": "Не указана",
+        "price_note_ru": "",
+        "warranty_ru": "",
+        "delivery_ru": "",
+        "contact_info": DEFAULT_CONTACT,
+        "matched_keywords": matched,
+        "fallback": False,
+        "reject_reason": reason,
+        "link": post.get("link") or "",
+        "guid": post.get("guid") or "",
+    }
+
+
+def should_notify(record: dict[str, Any]) -> bool:
+    if record.get("reject_reason"):
+        return False
+    if record.get("fallback"):
+        return bool(record.get("is_offer"))
+    return bool(record.get("is_offer")) and str(record.get("deal_type") or "") in ALLOWED_DEAL_TYPES
 
 
 def export_latest(records: list[dict[str, Any]]) -> None:
@@ -513,10 +572,25 @@ def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
     )
 
     records: list[dict[str, Any]] = []
-    if matches:
+    llm_matches: list[tuple[dict[str, Any], list[str]]] = []
+    skipped_local = 0
+    for post, matched in matches:
+        guid = str(post["guid"])
+        reason = local_reject_reason(post)
+        if reason:
+            records.append(build_skip_record(post, matched, reason))
+            seen[guid] = utc_now_iso()
+            skipped_local += 1
+            console.print(f"[dim]Отсев[/dim]: {guid} → {reason}")
+            continue
+        llm_matches.append((post, matched))
+    if skipped_local:
+        console.print(f"[cyan]Отсев[/cyan]: локально пропущено {skipped_local} без LLM")
+
+    if llm_matches:
         client = make_client()
         rates = fetch_fx_rates()
-        for post, matched in matches:
+        for post, matched in llm_matches:
             guid = str(post["guid"])
             try:
                 analysis = analyze_post(client, post, rates)
@@ -542,24 +616,17 @@ def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
         export_latest(records)
     append_report(records)
     prune_report()
-    notify_items = [
-        record
-        for record in records
-        if (
-            record.get("fallback")
-            or record.get("is_offer")
-            or not NOTIFY_OFFERS_ONLY
-        )
-    ]
+    notify_items = [record for record in records if should_notify(record)]
     skipped_records = [record for record in records if record not in notify_items]
     if skipped_records:
         skipped_types = ", ".join(
             f"{record.get('guid')}={record.get('deal_type')}"
             for record in skipped_records
         )
+        allowed = ",".join(ALLOWED_DEAL_TYPES)
         console.print(
-            f"[dim]Telegram[/dim]: пропущено непредложений {len(skipped_records)} "
-            f"(NOTIFY_OFFERS_ONLY={str(NOTIFY_OFFERS_ONLY).lower()}): {skipped_types}"
+            f"[dim]Telegram[/dim]: пропущено {len(skipped_records)} "
+            f"(ALLOWED_DEAL_TYPES={allowed}): {skipped_types}"
         )
     notify_matches(notify_items)
     console.print(

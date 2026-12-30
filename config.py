@@ -30,12 +30,29 @@ OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-chat").strip
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-NOTIFY_OFFERS_ONLY = os.getenv("NOTIFY_OFFERS_ONLY", "true").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
+
+
+def _csv_values(name: str, default: str) -> tuple[str, ...]:
+    raw = os.getenv(name, default)
+    values: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        key = item.casefold()
+        if item and key not in seen:
+            values.append(item)
+            seen.add(key)
+    return tuple(values)
+
+
+ALLOWED_DEAL_TYPES = _csv_values("ALLOWED_DEAL_TYPES", "Продажа")
+BLOCKED_CATEGORIES = tuple(
+    item.casefold()
+    for item in _csv_values(
+        "BLOCKED_CATEGORIES",
+        "carpool,daily,review,tech,expose,photo-share",
+    )
+)
 SEED_ON_EMPTY_STATE = os.getenv("SEED_ON_EMPTY_STATE", "false").strip().lower() in {
     "1",
     "true",
