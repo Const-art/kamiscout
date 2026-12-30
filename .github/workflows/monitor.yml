@@ -1,0 +1,66 @@
+name: KamiScout monitor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kamiscout-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Write keywords from secret
+        env:
+          KEYWORDS_LIST: ${{ secrets.KEYWORDS_LIST }}
+        run: |
+          umask 077
+          printf '%s\n' "$KEYWORDS_LIST" > keywords.txt
+
+      - name: Restore private state
+        env:
+          STATE_GIST_ID: ${{ secrets.STATE_GIST_ID }}
+          STATE_GIST_TOKEN: ${{ secrets.STATE_GIST_TOKEN }}
+        run: python state_sync.py pull
+
+      - name: Run monitor window
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_BASE_URL: https://openrouter.ai/api/v1
+          OPENROUTER_MODEL: deepseek/deepseek-chat
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NOTIFY_OFFERS_ONLY: "true"
+          SEED_ON_EMPTY_STATE: "true"
+          RSS_URL: https://rss.nodeseek.com/
+          FRESHNESS_HOURS: "24"
+          STATE_RETENTION_HOURS: "48"
+          POLL_INTERVAL_SEC: "60"
+          RUN_WINDOW_SEC: "540"
+        run: python main.py run
+
+      - name: Save private state
+        if: always()
+        env:
+          STATE_GIST_ID: ${{ secrets.STATE_GIST_ID }}
+          STATE_GIST_TOKEN: ${{ secrets.STATE_GIST_TOKEN }}
+        run: python state_sync.py push

@@ -1,0 +1,4 @@
+openai==3.76.1
+httpx==0.29.0
+rich==15.0.0
+python-dotenv==1.2.4
