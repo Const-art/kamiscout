@@ -12,12 +12,15 @@ from rich.console import Console
 
 from config import (
     HTTP_TIMEOUT,
+    KEYWORDS_PATH,
     MAX_RETRIES,
     RAW_POSTS_PATH,
     RAW_POSTS_RETENTION_HOURS,
     RESULTS_DIR,
     RETRY_BASE_DELAY,
     RSS_URL,
+    SEED_ON_EMPTY_STATE,
+    STATE_PATH,
     USER_AGENT,
 )
 
@@ -57,6 +60,47 @@ def parse_pub_date(value: str) -> str:
 
 def ensure_results_dir() -> None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_keywords(path=KEYWORDS_PATH) -> list[str]:
+    if not path.exists():
+        console.print(f"[yellow]Файл ключевых слов не найден: {path}[/yellow]")
+        return []
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split(",")] if "," in line else [line]
+        for part in parts:
+            key = part.casefold()
+            if part and key not in seen:
+                keywords.append(part)
+                seen.add(key)
+    return keywords
+
+
+def match_keywords(post: dict[str, Any], keywords: list[str]) -> list[str]:
+    haystack = f"{post.get('title') or ''}\n{post.get('description') or ''}".casefold()
+    matched: list[str] = []
+    for keyword in keywords:
+        if keyword.casefold() in haystack:
+            matched.append(keyword)
+    return matched
+
+
+def load_seen_guids() -> set[str]:
+    if not STATE_PATH.exists():
+        return set()
+    try:
+        payload = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return set()
+    seen = payload.get("seen", payload if isinstance(payload, dict) else {})
+    if not isinstance(seen, dict):
+        return set()
+    return {str(guid).strip() for guid in seen if str(guid).strip()}
 
 
 def load_raw_posts() -> list[dict[str, Any]]:
@@ -160,52 +204,89 @@ def _raw_post_stamp(post: dict[str, Any]) -> datetime | None:
     )
 
 
-def prune_raw_posts(posts: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    current = load_raw_posts() if posts is None else posts
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=RAW_POSTS_RETENTION_HOURS)
-    kept: list[dict[str, Any]] = []
-    for post in current:
-        stamp = _raw_post_stamp(post)
-        if stamp is None or stamp >= cutoff:
-            kept.append(post)
-    if len(kept) == len(current):
-        return kept
+def rewrite_raw_posts(posts: list[dict[str, Any]]) -> None:
     ensure_results_dir()
     tmp_path = RAW_POSTS_PATH.with_suffix(RAW_POSTS_PATH.suffix + ".tmp")
     with tmp_path.open("w", encoding="utf-8") as handle:
-        for post in kept:
+        for post in posts:
             handle.write(json.dumps(post, ensure_ascii=False) + "\n")
     tmp_path.replace(RAW_POSTS_PATH)
-    removed = len(current) - len(kept)
-    if removed:
+
+
+def prune_raw_posts(
+    posts: list[dict[str, Any]] | None = None,
+    keywords: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    current = load_raw_posts() if posts is None else posts
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=RAW_POSTS_RETENTION_HOURS)
+    active_keywords = load_keywords() if keywords is None else keywords
+    kept: list[dict[str, Any]] = []
+    dropped_old = 0
+    dropped_unmatched = 0
+    for post in current:
+        stamp = _raw_post_stamp(post)
+        if stamp is not None and stamp < cutoff:
+            dropped_old += 1
+            continue
+        if active_keywords and not match_keywords(post, active_keywords):
+            dropped_unmatched += 1
+            continue
+        kept.append(post)
+    if not dropped_old and not dropped_unmatched:
+        return kept
+    rewrite_raw_posts(kept)
+    if dropped_old:
         console.print(
-            f"[cyan]Архив[/cyan]: удалено {removed} записей старше "
+            f"[cyan]Архив[/cyan]: удалено {dropped_old} записей старше "
             f"{RAW_POSTS_RETENTION_HOURS:g} ч, осталось {len(kept)}"
+        )
+    if dropped_unmatched:
+        console.print(
+            f"[cyan]Архив[/cyan]: убрано {dropped_unmatched} записей без keywords, "
+            f"осталось {len(kept)}"
         )
     return kept
 
 
-def fetch_new_posts() -> list[dict[str, Any]]:
+_LAST_RSS_POSTS: list[dict[str, Any]] = []
+
+
+def last_rss_posts() -> list[dict[str, Any]]:
+    return list(_LAST_RSS_POSTS)
+
+
+def fetch_new_posts() -> list[str]:
+    global _LAST_RSS_POSTS
     ensure_results_dir()
     if not RAW_POSTS_PATH.exists():
         RAW_POSTS_PATH.touch()
-    existing = load_raw_posts()
+    keywords = load_keywords()
+    existing = prune_raw_posts(load_raw_posts(), keywords)
     known_guids, known_links = _known_ids(existing)
+    seen_guids = load_seen_guids()
     xml_text = fetch_rss_xml()
     parsed = parse_rss_items(xml_text)
-    fresh: list[dict[str, Any]] = []
+    _LAST_RSS_POSTS = parsed
+    matched_fresh: list[dict[str, Any]] = []
+    skipped_guids: list[str] = []
     for post in parsed:
         guid = str(post["guid"])
         link = str(post["link"])
-        if guid in known_guids or link in known_links:
+        if guid in known_guids or link in known_links or guid in seen_guids:
             continue
-        fresh.append(post)
-        known_guids.add(guid)
-        known_links.add(link)
-    append_raw_posts(fresh)
-    kept = prune_raw_posts(existing + fresh)
+        if keywords and match_keywords(post, keywords):
+            matched_fresh.append(post)
+            known_guids.add(guid)
+            known_links.add(link)
+            continue
+        skipped_guids.append(guid)
+        seen_guids.add(guid)
+    append_raw_posts(matched_fresh)
+    kept = prune_raw_posts(existing + matched_fresh, keywords)
     console.print(
-        f"[cyan]RSS[/cyan]: получено {len(parsed)}, новых {len(fresh)}, "
-        f"в архиве {len(kept)}"
+        f"[cyan]RSS[/cyan]: получено {len(parsed)}, совпадений {len(matched_fresh)}, "
+        f"без keywords {len(skipped_guids)}, в архиве {len(kept)}"
     )
-    return fresh
+    if skipped_guids and SEED_ON_EMPTY_STATE and not load_seen_guids():
+        return []
+    return skipped_guids

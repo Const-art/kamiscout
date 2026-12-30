@@ -13,8 +13,8 @@ console = Console()
 
 
 def run_cycle(*, write_latest: bool = True) -> list:
-    fetch_new_posts()
-    return process_posts(write_latest=write_latest)
+    skipped_guids = fetch_new_posts()
+    return process_posts(write_latest=write_latest, skipped_guids=skipped_guids)
 
 
 def run_once(window_sec: int) -> None:

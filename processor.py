@@ -14,7 +14,6 @@ from rich.console import Console
 from config import (
     DOC_TEXT_LIMIT,
     FRESHNESS_HOURS,
-    KEYWORDS_PATH,
     LATEST_PATH,
     MAX_RETRIES,
     ALLOWED_DEAL_TYPES,
@@ -31,7 +30,14 @@ from config import (
     STATE_PATH,
     STATE_RETENTION_HOURS,
 )
-from fetcher import ensure_results_dir, load_raw_posts, utc_now_iso
+from fetcher import (
+    ensure_results_dir,
+    last_rss_posts,
+    load_keywords,
+    load_raw_posts,
+    match_keywords,
+    utc_now_iso,
+)
 from notifier import notify_matches
 from offers import (
     DEFAULT_CONTACT,
@@ -91,25 +97,6 @@ def atomic_write(path: Path, text: str) -> None:
     tmp_path.replace(path)
 
 
-def load_keywords(path: Path = KEYWORDS_PATH) -> list[str]:
-    if not path.exists():
-        console.print(f"[yellow]Файл ключевых слов не найден: {path}[/yellow]")
-        return []
-    keywords: list[str] = []
-    seen: set[str] = set()
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = [part.strip() for part in line.split(",")] if "," in line else [line]
-        for part in parts:
-            key = part.casefold()
-            if part and key not in seen:
-                keywords.append(part)
-                seen.add(key)
-    return keywords
-
-
 def load_state() -> dict[str, str]:
     if not STATE_PATH.exists():
         return {}
@@ -158,15 +145,6 @@ def is_fresh(post: dict[str, Any], now: datetime) -> bool:
     if published is None:
         return True
     return published >= now - timedelta(hours=FRESHNESS_HOURS)
-
-
-def match_keywords(post: dict[str, Any], keywords: list[str]) -> list[str]:
-    haystack = f"{post.get('title') or ''}\n{post.get('description') or ''}".casefold()
-    matched: list[str] = []
-    for keyword in keywords:
-        if keyword.casefold() in haystack:
-            matched.append(keyword)
-    return matched
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
@@ -522,14 +500,18 @@ def make_client() -> OpenAI:
     )
 
 
-def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
+def process_posts(
+    *,
+    write_latest: bool = True,
+    skipped_guids: list[str] | None = None,
+) -> list[dict[str, Any]]:
     ensure_results_dir()
     ensure_report_file()
     prune_report()
     keywords = load_keywords()
     seen = load_state()
     if SEED_ON_EMPTY_STATE and not seen:
-        posts = load_raw_posts()
+        posts = last_rss_posts() or load_raw_posts()
         for post in posts:
             guid = str(post.get("guid") or "").strip()
             if guid:
@@ -548,6 +530,10 @@ def process_posts(*, write_latest: bool = True) -> list[dict[str, Any]]:
             export_latest([])
         return []
     now = datetime.now(timezone.utc)
+    for guid in skipped_guids or []:
+        guid_s = str(guid).strip()
+        if guid_s and guid_s not in seen:
+            seen[guid_s] = utc_now_iso()
     candidates: list[dict[str, Any]] = []
     for post in load_raw_posts():
         guid = str(post.get("guid") or "").strip()
